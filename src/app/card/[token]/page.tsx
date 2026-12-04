@@ -11,9 +11,12 @@ export const dynamic = "force-dynamic";
 export async function generateMetadata({ params }: { params: { token: string } }) {
   const card = await loadCard({ token: params.token });
   const name = card ? senderName(card) : "Meu cartão";
+  // O iPhone ignora o manifest e usa o apple-touch-icon para o ícone da tela inicial.
+  const icon = card?.template.design?.iconUrl || card?.company.brand?.iconUrl;
   return {
     title: card ? `${card.template.name} · ${name}` : "Meu cartão",
     manifest: `/card/${params.token}/manifest.webmanifest`,
+    ...(icon ? { icons: { icon, apple: icon } } : {}),
     appleWebApp: { capable: true, title: name, statusBarStyle: "black-translucent" as const },
     robots: { index: false, follow: false },
   };
