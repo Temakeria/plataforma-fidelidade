@@ -1,0 +1,7 @@
+{
+  "crons": [
+    { "path": "/api/cron/frequent", "schedule": "*/5 * * * *" },
+    { "path": "/api/cron/saipos", "schedule": "*/30 * * * *" },
+    { "path": "/api/cron/daily", "schedule": "0 12 * * *" }
+  ]
+}
