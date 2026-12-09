@@ -28,6 +28,7 @@ export const POST = route(async (req: Request) => {
     const msg = e instanceof Error ? e.message : String(e);
     console.error("saipos sync", msg);
     const friendly = /Saipos 40[13]/.test(msg) ? `Token recusado pela Saipos. ${msg}`
+      : /Saipos (429|5\d\d)/.test(msg) ? "A Saipos está sobrecarregada agora e não respondeu. Tente de novo em alguns minutos (a sincronização automática também tenta sozinha)."
       : /timeout|aborted/i.test(msg) ? "A Saipos demorou demais para responder. Tente de novo."
       : /fetch failed|ENOTFOUND|ECONNREFUSED/i.test(msg) ? "Não consegui conectar na Saipos."
       : msg;
