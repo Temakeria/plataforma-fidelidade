@@ -69,7 +69,7 @@ async function callSaipos(path: string, query: Record<string, string | number>, 
       method: "POST",
       headers: { "Content-Type": "application/json", "x-region": "sa-east-1", "x-proxy-secret": secret, ...(apikey ? { apikey } : {}) },
       body: JSON.stringify({ path, query, auth }),
-      signal: AbortSignal.timeout(40000),
+      signal: AbortSignal.timeout(25000),
       cache: "no-store",
     });
     const raw = await res.text();
@@ -83,71 +83,93 @@ async function callSaipos(path: string, query: Record<string, string | number>, 
   }
   const u = new URL(`https://data.saipos.io/v1/${path}`);
   for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v));
-  const res = await fetch(u, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(30000), cache: "no-store" });
+  const res = await fetch(u, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(20000), cache: "no-store" });
   return { status: res.status, text: await res.text() };
 }
 
 const clean = (t: string) => String(t).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
 
-/** A Saipos às vezes responde 502/503/504 quando está sobrecarregada: tenta de novo com espera. */
-async function callWithRetry(query: Record<string, string | number>, auth: string) {
-  const waits = [2000, 5000, 10000];
+const PAGE = 300;          // padrão da Saipos; páginas maiores da rede toda estouram o tempo deles
+const BUDGET_MS = 20000;   // cada chamada ao sistema tem tempo limitado (Netlify): trabalha em fatias
+
+type Query = Record<string, string | number>;
+const authCache = new Map<string, string>();
+
+/** A Saipos às vezes responde 429/5xx quando está sobrecarregada: tenta de novo, sem passar do prazo. */
+async function callWithRetry(query: Query, auth: string, deadline: number) {
   let r = await callSaipos("search_sales", query, auth);
-  for (const w of waits) {
+  for (const w of [1500, 4000]) {
     if (![429, 500, 502, 503, 504].includes(r.status)) break;
+    if (Date.now() + w + 8000 > deadline) break;
     await new Promise((res) => setTimeout(res, w));
     r = await callSaipos("search_sales", query, auth);
   }
   return r;
 }
 
-/** Vendas de um turno (shift_date), paginando. */
-export async function fetchSales(token: string, shiftDate: string) {
+/** Uma página de vendas da Saipos. */
+async function fetchPage(token: string, column: "shift_date" | "updated_at", start: string, end: string, offset: number, deadline: number) {
   const t = token.trim();
   // A documentação não diz o formato do cabeçalho: tenta "Bearer <token>" e, se recusar, o token puro.
-  const authOptions = /^bearer\s/i.test(t) ? [t] : [`Bearer ${t}`, t];
-  // Páginas de 300 (padrão da Saipos): páginas grandes da rede toda estouram o tempo do servidor deles.
-  const limit = 300;
+  const options = /^bearer\s/i.test(t) ? [t] : [`Bearer ${t}`, t];
+  const query = { p_date_column_filter: column, p_filter_date_start: start, p_filter_date_end: end, p_limit: PAGE, p_offset: offset };
+  let auth = authCache.get(t) ?? options[0];
+  let r = await callWithRetry(query, auth, deadline);
+  if ((r.status === 401 || r.status === 403) && !authCache.has(t) && options.length > 1) {
+    const alt = await callWithRetry(query, options[1], deadline);
+    if (alt.status >= 200 && alt.status < 300) { r = alt; auth = options[1]; }
+  }
+  if (r.status < 200 || r.status >= 300) throw new Error(`Saipos ${r.status}: ${clean(r.text)}`);
+  authCache.set(t, auth);
+  let data: unknown;
+  try { data = JSON.parse(r.text); } catch { throw new Error(`Saipos respondeu algo inesperado: ${clean(r.text)}`); }
+  const d = data as { sales?: unknown; data?: unknown };
+  const page = Array.isArray(data) ? data : Array.isArray(d.sales) ? d.sales : Array.isArray(d.data) ? d.data : null;
+  if (!page) throw new Error(`Resposta da Saipos sem lista de vendas: ${clean(r.text)}`);
+  return page as Record<string, unknown>[];
+}
+
+/** Vendas de um turno inteiro (usado em testes e ferramentas; o sistema usa as fatias abaixo). */
+export async function fetchSales(token: string, shiftDate: string) {
   const all: Record<string, unknown>[] = [];
-  let auth = authOptions[0];
-  for (let offset = 0; offset < 50000; offset += limit) {
-    const query = {
-      p_date_column_filter: "shift_date",
-      p_filter_date_start: `${shiftDate}T00:00:00`,
-      p_filter_date_end: `${shiftDate}T23:59:59`,
-      p_limit: limit,
-      p_offset: offset,
-    };
-    let r = await callWithRetry(query, auth);
-    if (offset === 0 && (r.status === 401 || r.status === 403) && authOptions.length > 1) {
-      const alt = await callWithRetry(query, authOptions[1]);
-      if (alt.status >= 200 && alt.status < 300) { r = alt; auth = authOptions[1]; }
-    }
-    if (r.status < 200 || r.status >= 300) throw new Error(`Saipos ${r.status}: ${clean(r.text)}`);
-    let data: unknown;
-    try { data = JSON.parse(r.text); } catch { throw new Error(`Saipos respondeu algo inesperado: ${clean(r.text)}`); }
-    const d = data as { sales?: unknown; data?: unknown };
-    const page = Array.isArray(data) ? data : Array.isArray(d.sales) ? d.sales : Array.isArray(d.data) ? d.data : null;
-    if (!page) throw new Error(`Resposta da Saipos sem lista de vendas: ${clean(r.text)}`);
-    all.push(...(page as Record<string, unknown>[]));
-    if (page.length < limit) break;
+  const deadline = Date.now() + 10 * 60000;
+  for (let offset = 0; offset < 50000; offset += PAGE) {
+    const page = await fetchPage(token, "shift_date", `${shiftDate}T00:00:00`, `${shiftDate}T23:59:59`, offset, deadline);
+    all.push(...page);
+    if (page.length < PAGE) break;
   }
   return all;
 }
 
-/** Processa um dia de vendas. Seguro para rodar várias vezes. */
-export async function syncSaipos(companyId: string, shiftDate: string, salesOverride?: Record<string, unknown>[]) {
-  const cfg = await getSetting<SaiposConfig>(companyId, "saipos");
-  if (!cfg?.enabled && !salesOverride) return { skipped: "Integração Saipos desligada" };
-  if (!cfg?.templateSlug) throw new Error("Defina o cartão que recebe o crédito do Saipos");
+export interface SyncResult {
+  date: string; sales: number; credited: number; duplicate: number; noDocument: number; noCustomer: number;
+  canceled: number; errors: number; delivery: number; receipts: number; receiptCredited: number; receiptRejected: number;
+}
+const emptyResult = (date: string): SyncResult => ({ date, sales: 0, credited: 0, duplicate: 0, noDocument: 0, noCustomer: 0, canceled: 0, errors: 0, delivery: 0, receipts: 0, receiptCredited: 0, receiptRejected: 0 });
+export function addResults(a: SyncResult, b: Partial<SyncResult>) {
+  for (const k of Object.keys(a) as (keyof SyncResult)[]) if (k !== "date" && typeof b[k] === "number") (a[k] as number) += b[k] as number;
+  return a;
+}
 
+interface Ctx { companyId: string; cfg: SaiposConfig; tplId: string; storeMap: Map<string, string>; storeIds: string[] }
+async function loadCtx(companyId: string, requireEnabled: boolean): Promise<Ctx | null> {
+  const cfg = await getSetting<SaiposConfig>(companyId, "saipos");
+  if (requireEnabled && !cfg?.enabled) return null;
+  if (!cfg?.templateSlug) throw new Error("Defina o cartão que recebe o crédito do Saipos");
   const { data: tpl } = await db().from("card_templates").select("id").eq("company_id", companyId).eq("slug", cfg.templateSlug).maybeSingle();
   if (!tpl) throw new Error(`Cartão "${cfg.templateSlug}" não encontrado`);
   const { data: stores } = await db().from("stores").select("id, saipos_store_id").eq("company_id", companyId).not("saipos_store_id", "is", null);
-  const storeMap = new Map((stores ?? []).map((s) => [String(s.saipos_store_id), s.id as string]));
+  return {
+    companyId, cfg, tplId: tpl.id,
+    storeMap: new Map((stores ?? []).map((s) => [String(s.saipos_store_id), s.id as string])),
+    storeIds: (stores ?? []).map((s) => s.id as string),
+  };
+}
 
-  const sales = salesOverride ?? await fetchSales(cfg.token, shiftDate);
-  const out = { date: shiftDate, sales: sales.length, credited: 0, duplicate: 0, noDocument: 0, noCustomer: 0, canceled: 0, errors: 0, delivery: 0 };
+/** Processa um lote de vendas: índice de cupons, crédito por CPF e cupons pendentes. Seguro repetir. */
+async function processSales(ctx: Ctx, sales: Record<string, unknown>[], fallbackShift: string, out: SyncResult) {
+  const { companyId, cfg, storeMap } = ctx;
+  out.sales += sales.length;
 
   // Índice pela chave da NFC-e, para o cliente escanear o cupom fiscal.
   const receiptRows: Record<string, unknown>[] = [];
@@ -157,7 +179,7 @@ export async function syncSaipos(companyId: string, shiftDate: string, salesOver
     if (!cfg.includeDelivery && s.saleType === 1) continue;
     receiptRows.push({
       company_id: companyId, access_key: s.accessKey, external_ref: `saipos:${s.id}`, store_id: storeMap.get(s.storeId) ?? null,
-      amount: s.amountCents, shift_date: s.shiftDate ?? shiftDate, sale_at: s.createdAt, canceled: s.canceled, updated_at: new Date().toISOString(),
+      amount: s.amountCents, shift_date: s.shiftDate ?? fallbackShift, sale_at: s.createdAt, canceled: s.canceled, updated_at: new Date().toISOString(),
     });
   }
   for (let i = 0; i < receiptRows.length; i += 500)
@@ -174,7 +196,7 @@ export async function syncSaipos(companyId: string, shiftDate: string, salesOver
 
     const { data: cust } = await db().from("customers").select("id").eq("company_id", companyId).eq("cpf", s.document).maybeSingle();
     const card = cust
-      ? (await db().from("customer_cards").select("id").eq("customer_id", cust.id).eq("template_id", tpl.id).eq("status", "active").maybeSingle()).data
+      ? (await db().from("customer_cards").select("id").eq("customer_id", cust.id).eq("template_id", ctx.tplId).eq("status", "active").maybeSingle()).data
       : null;
     if (!card) {
       out.noCustomer++;
@@ -193,10 +215,94 @@ export async function syncSaipos(companyId: string, shiftDate: string, salesOver
   }
 
   const receipts = await processPendingClaims(companyId, receiptRows.map((r) => r.access_key as string));
-  Object.assign(out, { receipts: receiptRows.length, receiptCredited: receipts.credited, receiptRejected: receipts.rejected });
+  out.receipts += receiptRows.length; out.receiptCredited += receipts.credited; out.receiptRejected += receipts.rejected;
+}
 
-  for (const st of stores ?? [])
-    await db().from("saipos_sync").upsert({ store_id: st.id, company_id: companyId, last_shift_date: shiftDate, last_run_at: new Date().toISOString(), last_result: out });
+async function saveSyncStatus(ctx: Ctx, shiftDate: string, out: SyncResult) {
+  const now = new Date().toISOString();
+  if (ctx.storeIds.length)
+    await db().from("saipos_sync").upsert(ctx.storeIds.map((id) => ({ store_id: id, company_id: ctx.companyId, last_shift_date: shiftDate, last_run_at: now, last_result: out })));
+}
+
+/** Processa vendas já em mãos (JSON colado no painel / testes). */
+export async function syncSaipos(companyId: string, shiftDate: string, salesOverride: Record<string, unknown>[]) {
+  const ctx = (await loadCtx(companyId, false))!;
+  const out = emptyResult(shiftDate);
+  await processSales(ctx, salesOverride, shiftDate, out);
+  await saveSyncStatus(ctx, shiftDate, out);
+  return out;
+}
+
+/** "Buscar vendas do dia" no painel: processa algumas páginas por chamada e devolve onde parou. */
+export async function syncSaiposDay(companyId: string, shiftDate: string, offset = 0) {
+  const ctx = await loadCtx(companyId, false);
+  if (!ctx?.cfg.token) throw new Error("Cole o token da Saipos e salve antes de buscar.");
+  const deadline = Date.now() + BUDGET_MS;
+  const out = emptyResult(shiftDate);
+  let next: number | null = offset;
+  while (next !== null) {
+    const page = await fetchPage(ctx.cfg.token, "shift_date", `${shiftDate}T00:00:00`, `${shiftDate}T23:59:59`, next, deadline);
+    await processSales(ctx, page, shiftDate, out);
+    next = page.length < PAGE ? null : next + PAGE;
+    if (next !== null && Date.now() + 9000 > deadline) break; // continua na próxima chamada
+  }
+  await saveSyncStatus(ctx, shiftDate, out);
+  return { result: out, nextOffset: next };
+}
+
+interface SyncState {
+  inc?: { start: string; end: string | null; offset: number };
+  catchup?: { date: string; offset: number; done: boolean };
+}
+const spLocal = (d: Date) => new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "medium" }).format(d).replace(" ", "T");
+
+/** Tarefa automática: busca só o que mudou desde a última vez (updated_at) e, com o tempo que sobrar,
+ *  repassa o turno de ontem inteiro. Trabalha em fatias e continua de onde parou na próxima execução. */
+export async function syncSaiposCron(companyId: string, deadline: number) {
+  const ctx = await loadCtx(companyId, true);
+  if (!ctx) return { skipped: "Integração Saipos desligada" };
+  if (!ctx.cfg.token) return { skipped: "Sem token" };
+  const { data: row } = await db().from("settings").select("value").eq("company_id", companyId).eq("key", "saipos_state").maybeSingle();
+  const state = (row?.value ?? {}) as SyncState;
+  const now = new Date();
+  const today = spLocal(now).slice(0, 10);
+  const yesterday = spLocal(new Date(now.getTime() - 86400000)).slice(0, 10);
+  const out = emptyResult(today);
+  const enough = () => Date.now() + 9000 < deadline;
+
+  try {
+    // 1) Vendas alteradas desde a última execução (com 10 min de folga).
+    let inc = state.inc ?? { start: `${yesterday}T00:00:00`, end: null, offset: 0 };
+    if (inc.start < `${yesterday}T00:00:00`) inc = { start: `${yesterday}T00:00:00`, end: null, offset: 0 };
+    const end = inc.end ?? spLocal(now);
+    let offset = inc.offset;
+    while (true) {
+      const page = await fetchPage(ctx.cfg.token, "updated_at", inc.start, end, offset, deadline);
+      await processSales(ctx, page, today, out);
+      if (page.length < PAGE) {
+        state.inc = { start: spLocal(new Date(new Date(`${end}-03:00`).getTime() - 10 * 60000)), end: null, offset: 0 };
+        break;
+      }
+      offset += PAGE;
+      state.inc = { start: inc.start, end, offset };
+      if (!enough()) break;
+    }
+
+    // 2) Repasse completo do turno de ontem (pega o que escapou), aos poucos.
+    if (enough() && !(state.catchup?.date === yesterday && state.catchup.done)) {
+      const c = state.catchup?.date === yesterday ? state.catchup : { date: yesterday, offset: 0, done: false };
+      while (enough()) {
+        const page = await fetchPage(ctx.cfg.token, "shift_date", `${yesterday}T00:00:00`, `${yesterday}T23:59:59`, c.offset, deadline);
+        await processSales(ctx, page, yesterday, out);
+        if (page.length < PAGE) { c.done = true; break; }
+        c.offset += PAGE;
+      }
+      state.catchup = c;
+    }
+  } finally {
+    await db().from("settings").upsert({ company_id: companyId, key: "saipos_state", value: state, updated_at: new Date().toISOString() });
+    await saveSyncStatus(ctx, today, out);
+  }
   return out;
 }
 

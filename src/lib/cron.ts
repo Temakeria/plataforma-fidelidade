@@ -6,7 +6,7 @@ import { deliver, getSetting } from "./notify";
 import { CARD_SELECT, loadCard, runOperation, renderMessage, senderName, type FullCard } from "./cards";
 import { onCardEvent, runSteps, type Automation } from "./automations";
 import { sendCampaign } from "./campaigns";
-import { syncSaipos, type SaiposConfig } from "./saipos";
+import { syncSaiposCron } from "./saipos";
 
 const SP_TZ = "America/Sao_Paulo";
 const spDate = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: SP_TZ }).format(d); // YYYY-MM-DD
@@ -137,16 +137,20 @@ export async function runDaily() {
   return out;
 }
 
-/** Saipos: hoje e ontem (turnos que viram a meia-noite), para cada empresa com a integração ligada. */
+/** Saipos: busca as vendas alteradas desde a última execução, em fatias que cabem no tempo da chamada.
+ *  Empresas que não couberem nesta execução ficam para a próxima (as mais atrasadas primeiro). */
 export async function runSaipos() {
-  const now = new Date();
-  const today = spDate(now), yesterday = spDate(new Date(now.getTime() - 86400000));
+  const deadline = Date.now() + 22000;
   const results: Record<string, unknown> = {};
-  for (const companyId of await activeCompanyIds()) {
-    const cfg = await getSetting<SaiposConfig>(companyId, "saipos");
-    if (!cfg?.enabled) continue;
+  const ids = await activeCompanyIds();
+  const { data: sync } = await db().from("saipos_sync").select("company_id, last_run_at").in("company_id", ids);
+  const last = new Map<string, string>();
+  for (const r of sync ?? []) if (!last.has(r.company_id) || r.last_run_at > last.get(r.company_id)!) last.set(r.company_id, r.last_run_at);
+  ids.sort((a, b) => (last.get(a) ?? "").localeCompare(last.get(b) ?? ""));
+  for (const companyId of ids) {
+    if (Date.now() + 9000 > deadline) { results[companyId] = { deferred: true }; continue; }
     try {
-      results[companyId] = { yesterday: await syncSaipos(companyId, yesterday), today: await syncSaipos(companyId, today) };
+      results[companyId] = await syncSaiposCron(companyId, deadline);
     } catch (e) {
       results[companyId] = { error: (e as Error).message }; // erro de uma empresa não para as outras
     }

@@ -1,6 +1,6 @@
 import { requireManager, route } from "@/lib/auth";
 import { db } from "@/lib/supabase";
-import { syncSaipos } from "@/lib/saipos";
+import { syncSaipos, syncSaiposDay } from "@/lib/saipos";
 import { fail, json } from "@/lib/util";
 
 export const dynamic = "force-dynamic";
@@ -21,8 +21,9 @@ export const POST = route(async (req: Request) => {
   const b = await req.json();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.date ?? ""))) return fail("Data inválida (AAAA-MM-DD).");
   try {
-    const result = await syncSaipos(m.company_id, b.date, Array.isArray(b.sales) ? b.sales : undefined);
-    return json({ result });
+    if (Array.isArray(b.sales)) return json({ result: await syncSaipos(m.company_id, b.date, b.sales), nextOffset: null });
+    const offset = Number.isInteger(b.offset) && b.offset >= 0 ? b.offset : 0;
+    return json(await syncSaiposDay(m.company_id, b.date, offset)); // { result, nextOffset }: o painel chama de novo até nextOffset = null
   } catch (e) {
     // Mostra o motivo real (token inválido, cartão não escolhido, Saipos fora do ar…)
     const msg = e instanceof Error ? e.message : String(e);
