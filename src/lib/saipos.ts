@@ -53,8 +53,12 @@ export async function fetchSales(token: string, shiftDate: string) {
     signal: AbortSignal.timeout(30000),
   });
   if (!res.ok) throw new Error(`Saipos ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const data = await res.json();
-  return (data.sales ?? []) as Record<string, unknown>[];
+  const text = await res.text();
+  let data: { sales?: unknown; data?: unknown } | unknown[];
+  try { data = JSON.parse(text); } catch { throw new Error(`Saipos respondeu algo inesperado: ${text.slice(0, 200)}`); }
+  const list = Array.isArray(data) ? data : Array.isArray(data.sales) ? data.sales : Array.isArray(data.data) ? data.data : null;
+  if (!list) throw new Error(`Resposta da Saipos sem lista de vendas: ${text.slice(0, 200)}`);
+  return list as Record<string, unknown>[];
 }
 
 /** Processa um dia de vendas. Seguro para rodar várias vezes. */
