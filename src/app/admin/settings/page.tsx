@@ -62,11 +62,11 @@ function Saipos() {
   async function run(test: boolean) {
     setBusy(true);
     const fmt = (t: any) => `Vendas: ${t.sales} · creditadas: ${t.credited} · sem CPF: ${t.noDocument} · CPF sem cartão: ${t.noCustomer} · já lançadas: ${t.duplicate}${t.receipts != null ? ` · cupons fiscais lidos: ${t.receipts}` : ""}${t.receiptCredited ? ` · cupons creditados: ${t.receiptCredited}` : ""}`;
+    const total: any = {};
     try {
       let sales;
       if (test) { const j = JSON.parse(sample); sales = Array.isArray(j) ? j : j.sales; }
       // A rede toda não cabe numa chamada: o servidor devolve onde parou e o painel continua.
-      const total: any = {};
       let offset: number | null = 0;
       while (offset !== null) {
         const r: any = await api<any>("/api/admin/saipos", { date, sales, offset });
@@ -76,7 +76,10 @@ function Saipos() {
       }
       n.ok(fmt(total));
       reload();
-    } catch (e) { n.err(e); }
+    } catch (e) {
+      const partial = Object.keys(total).length ? ` Até parar: ${fmt(total)}.` : "";
+      n.err(new Error(`${(e as Error).message}${partial}`));
+    }
     setBusy(false);
   }
   if (!v) return null;

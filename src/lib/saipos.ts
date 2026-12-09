@@ -108,7 +108,7 @@ async function callWithRetry(query: Query, auth: string, deadline: number) {
 }
 
 /** Uma página de vendas da Saipos. */
-async function fetchPage(token: string, column: "shift_date" | "updated_at", start: string, end: string, offset: number, deadline: number) {
+async function fetchPage(token: string, column: "shift_date" | "updated_at" | "created_at", start: string, end: string, offset: number, deadline: number) {
   const t = token.trim();
   // A documentação não diz o formato do cabeçalho: tenta "Bearer <token>" e, se recusar, o token puro.
   const options = /^bearer\s/i.test(t) ? [t] : [`Bearer ${t}`, t];
@@ -233,19 +233,38 @@ export async function syncSaipos(companyId: string, shiftDate: string, salesOver
   return out;
 }
 
-/** "Buscar vendas do dia" no painel: processa algumas páginas por chamada e devolve onde parou. */
+/** Janelas de 3 h por horário de criação cobrindo um turno (das 06:00 do dia às 06:00 do dia seguinte).
+ *  Consultas pequenas: a Saipos recusa (sobrecarga) a busca do turno inteiro da rede de uma vez. */
+const WINDOW_H = 3;
+function dayWindows(shiftDate: string): [string, string][] {
+  const out: [string, string][] = [];
+  const base = new Date(`${shiftDate}T06:00:00Z`).getTime();
+  const fmt = (ms: number) => new Date(ms).toISOString().slice(0, 19);
+  for (let h = 0; h < 24; h += WINDOW_H) out.push([fmt(base + h * 3600000), fmt(base + (h + WINDOW_H) * 3600000 - 1000)]);
+  return out;
+}
+/** Posição dentro do dia: janela * 1.000.000 + deslocamento na janela. */
+const CURSOR = 1_000_000;
+
+/** Lê um turno aos poucos a partir de `cursor`; devolve o próximo cursor (ou null no fim). */
+async function syncDaySlice(ctx: Ctx, shiftDate: string, cursor: number, deadline: number, out: SyncResult): Promise<number | null> {
+  const wins = dayWindows(shiftDate);
+  let w = Math.floor(cursor / CURSOR), off = cursor % CURSOR;
+  while (w < wins.length) {
+    const page = await fetchPage(ctx.cfg.token, "created_at", wins[w][0], wins[w][1], off, deadline);
+    await processSales(ctx, page, shiftDate, out);
+    if (page.length < PAGE) { w++; off = 0; } else off += PAGE;
+    if (w < wins.length && Date.now() + 9000 > deadline) return w * CURSOR + off;
+  }
+  return null;
+}
+
+/** "Buscar vendas do dia" no painel: processa um pedaço por chamada e devolve onde parou. */
 export async function syncSaiposDay(companyId: string, shiftDate: string, offset = 0) {
   const ctx = await loadCtx(companyId, false);
   if (!ctx?.cfg.token) throw new Error("Cole o token da Saipos e salve antes de buscar.");
-  const deadline = Date.now() + BUDGET_MS;
   const out = emptyResult(shiftDate);
-  let next: number | null = offset;
-  while (next !== null) {
-    const page = await fetchPage(ctx.cfg.token, "shift_date", `${shiftDate}T00:00:00`, `${shiftDate}T23:59:59`, next, deadline);
-    await processSales(ctx, page, shiftDate, out);
-    next = page.length < PAGE ? null : next + PAGE;
-    if (next !== null && Date.now() + 9000 > deadline) break; // continua na próxima chamada
-  }
+  const next = await syncDaySlice(ctx, shiftDate, offset, Date.now() + BUDGET_MS, out);
   await saveSyncStatus(ctx, shiftDate, out);
   return { result: out, nextOffset: next };
 }
@@ -272,8 +291,9 @@ export async function syncSaiposCron(companyId: string, deadline: number) {
 
   try {
     // 1) Vendas alteradas desde a última execução (com 10 min de folga).
-    let inc = state.inc ?? { start: `${yesterday}T00:00:00`, end: null, offset: 0 };
-    if (inc.start < `${yesterday}T00:00:00`) inc = { start: `${yesterday}T00:00:00`, end: null, offset: 0 };
+    // Começa pelas vendas de hoje (ontem é coberto pelo repasse abaixo). Atraso grande: recomeça de hoje.
+    let inc = state.inc ?? { start: `${today}T00:00:00`, end: null, offset: 0 };
+    if (inc.start < `${yesterday}T00:00:00`) inc = { start: `${today}T00:00:00`, end: null, offset: 0 };
     const end = inc.end ?? spLocal(now);
     let offset = inc.offset;
     while (true) {
@@ -291,12 +311,8 @@ export async function syncSaiposCron(companyId: string, deadline: number) {
     // 2) Repasse completo do turno de ontem (pega o que escapou), aos poucos.
     if (enough() && !(state.catchup?.date === yesterday && state.catchup.done)) {
       const c = state.catchup?.date === yesterday ? state.catchup : { date: yesterday, offset: 0, done: false };
-      while (enough()) {
-        const page = await fetchPage(ctx.cfg.token, "shift_date", `${yesterday}T00:00:00`, `${yesterday}T23:59:59`, c.offset, deadline);
-        await processSales(ctx, page, yesterday, out);
-        if (page.length < PAGE) { c.done = true; break; }
-        c.offset += PAGE;
-      }
+      const next = await syncDaySlice(ctx, yesterday, c.offset, deadline, out);
+      if (next === null) c.done = true; else c.offset = next;
       state.catchup = c;
     }
   } finally {
