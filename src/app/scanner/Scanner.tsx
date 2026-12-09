@@ -6,6 +6,7 @@ import { api, brl, toCents, fmtDateTime, TX_LABELS } from "@/lib/client";
 import { browserClient } from "@/lib/supabase-browser";
 import type { PassView } from "@/lib/view";
 import { brandVars, type Brand } from "@/lib/brand";
+import StatusButton, { toneOf, type Phase } from "@/components/StatusButton";
 
 interface Me { manager: { name: string; role: string; storeId: string | null; kiosk: boolean; canAdjust: boolean }; company: { name: string; brand: Brand }; stores: { id: string; name: string }[] }
 interface SCard {
@@ -24,6 +25,8 @@ type Screen = { s: "home" } | { s: "camera" } | { s: "list"; cards: SCard[] } | 
   | { s: "done"; card: SCard; message: string; discount: number };
 
 const STORE_KEY = "scanner-store";
+const SUCCESS_MS = 900; // tempo do ✓ antes de mostrar o resultado
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function beep() {
   try {
@@ -41,6 +44,8 @@ export default function Scanner() {
   const [q, setQ] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<{ key: string; phase: Phase } | null>(null);
+  const phaseOf = (key: string): Phase => (pending?.key === key ? pending.phase : "idle");
 
   useEffect(() => {
     api<Me>("/api/scanner/me").then((m) => {
@@ -61,20 +66,22 @@ export default function Scanner() {
     setBusy(false);
   }, []);
 
-  async function run(card: SCard, body: Record<string, unknown>) {
+  async function run(card: SCard, body: Record<string, unknown>, key = "") {
     setErr(""); setBusy(true);
+    if (key) setPending({ key, phase: "loading" });
     try {
       const r = await api<{ message: string; discountToApply: number; card: SCard }>("/api/scanner/op", { cardId: card.id, storeId: store, ...body });
+      if (key) { setPending({ key, phase: "success" }); beep(); await sleep(SUCCESS_MS); }
       setScreen({ s: "done", card: r.card ?? card, message: r.message, discount: r.discountToApply ?? 0 });
     } catch (e) { setErr((e as Error).message); }
-    setBusy(false);
+    setPending(null); setBusy(false);
   }
 
   function chooseAction(card: SCard, op: string) {
     setErr("");
     if (["purchase", "redeem", "gift_spend", "gift_load"].includes(op)) return setScreen({ s: "amount", card, op });
     if ((op === "reward_redeem" && card.catalog) || op === "membership_renew" || op === "visit_load") return setScreen({ s: "pick", card, op });
-    run(card, { op: { op } });
+    run(card, { op: { op } }, `act:${op}`);
   }
 
   if (needLogin) return (
@@ -133,21 +140,21 @@ export default function Scanner() {
         )}
 
         {screen.s === "card" && (
-          <CardScreen card={screen.card} busy={busy} canAdjust={me.manager.canAdjust}
+          <CardScreen card={screen.card} busy={busy} canAdjust={me.manager.canAdjust} phaseOf={phaseOf}
             onAction={(op) => chooseAction(screen.card, op)}
-            onPromo={() => run(screen.card, { action: "promotion", promotionId: screen.card.promotion!.id })}
+            onPromo={() => run(screen.card, { action: "promotion", promotionId: screen.card.promotion!.id }, "promo")}
             onResend={() => run(screen.card, { action: "resend_link" })}
-            onAdjust={(amount, note) => run(screen.card, { action: "adjust", amount, note })}
+            onAdjust={(amount, note) => run(screen.card, { action: "adjust", amount, note }, "adjust")}
             onBack={() => setScreen({ s: "home" })} />
         )}
 
         {screen.s === "amount" && (
-          <AmountScreen card={screen.card} op={screen.op} busy={busy}
+          <AmountScreen card={screen.card} op={screen.op} busy={busy} phase={phaseOf("amount")}
             onBack={() => setScreen({ s: "card", card: screen.card })}
             onConfirm={(amount, redeem) => {
               const op = screen.op;
-              if (op === "purchase") run(screen.card, { op: { op, amount, ...(redeem ? { redeem } : {}) } });
-              else run(screen.card, { op: { op, amount } });
+              if (op === "purchase") run(screen.card, { op: { op, amount, ...(redeem ? { redeem } : {}) } }, "amount");
+              else run(screen.card, { op: { op, amount } }, "amount");
             }} />
         )}
 
@@ -157,10 +164,10 @@ export default function Scanner() {
             {(screen.op === "reward_redeem" ? screen.card.catalog ?? [] : screen.op === "membership_renew" ? screen.card.plans ?? [] : screen.card.packages ?? []).map((i: any) => {
               const disabled = screen.op === "reward_redeem" && screen.card.balance < i.cost;
               return (
-                <button key={i.id} className="btn big" disabled={disabled || busy} style={{ justifyContent: "space-between" }}
-                  onClick={() => run(screen.card, { op: screen.op === "reward_redeem" ? { op: "reward_redeem", itemId: i.id } : screen.op === "membership_renew" ? { op: "membership_renew", planId: i.id } : { op: "visit_load", packageId: i.id } })}>
-                  <span>{i.name}</span><span className="num">{screen.op === "reward_redeem" ? `${i.cost} pts` : brl(i.price)}</span>
-                </button>
+                <StatusButton key={i.id} tone={toneOf(screen.op)} className="big" disabled={disabled || busy} phase={phaseOf(`pick:${i.id}`)}
+                  onClick={() => run(screen.card, { op: screen.op === "reward_redeem" ? { op: "reward_redeem", itemId: i.id } : screen.op === "membership_renew" ? { op: "membership_renew", planId: i.id } : { op: "visit_load", packageId: i.id } }, `pick:${i.id}`)}>
+                  <span style={{ display: "flex", justifyContent: "space-between", width: "100%" }}><span>{i.name}</span><span className="num">{screen.op === "reward_redeem" ? `${i.cost} pts` : brl(i.price)}</span></span>
+                </StatusButton>
               );
             })}
             <button className="btn" onClick={() => setScreen({ s: "card", card: screen.card })}>Voltar</button>
@@ -210,8 +217,8 @@ function Camera({ onCode, onCancel }: { onCode: (c: string) => void; onCancel: (
   );
 }
 
-function CardScreen({ card, busy, canAdjust, onAction, onPromo, onResend, onAdjust, onBack }: {
-  card: SCard; busy: boolean; canAdjust: boolean; onAction: (op: string) => void; onPromo: () => void; onResend: () => void;
+function CardScreen({ card, busy, canAdjust, phaseOf, onAction, onPromo, onResend, onAdjust, onBack }: {
+  card: SCard; busy: boolean; canAdjust: boolean; phaseOf: (key: string) => Phase; onAction: (op: string) => void; onPromo: () => void; onResend: () => void;
   onAdjust: (amount: number, note: string) => void; onBack: () => void;
 }) {
   const [adjust, setAdjust] = useState(false);
@@ -231,15 +238,15 @@ function CardScreen({ card, busy, canAdjust, onAction, onPromo, onResend, onAdju
       <Pass view={card.view} showQr={false} />
       {card.status === "active" ? (
         <div className="grid2">
-          {card.actions.map((a, i) => (
-            <button key={a.op} className={`btn big ${i === 0 ? "primary" : ""}`} disabled={busy} onClick={() => onAction(a.op)}>{a.label}</button>
+          {card.actions.map((a) => (
+            <StatusButton key={a.op} tone={toneOf(a.op)} className="big" disabled={busy} phase={phaseOf(`act:${a.op}`)} onClick={() => onAction(a.op)}>{a.label}</StatusButton>
           ))}
         </div>
       ) : <div className="alert error">Cartão {card.status === "used" ? "já utilizado" : card.status === "expired" ? "vencido" : "bloqueado"}.</div>}
       {card.promotion && card.status === "active" && (
         <div className="panel row">
           <div style={{ flex: 1 }}><b>{card.promotion.name}</b><div className="small mute">{card.promotion.description}</div></div>
-          <button className="btn" disabled={busy} onClick={onPromo}>Usar promoção</button>
+          <StatusButton tone="spend" disabled={busy} phase={phaseOf("promo")} onClick={onPromo}>Usar promoção</StatusButton>
         </div>
       )}
       {card.recent.length > 0 && (
@@ -265,14 +272,14 @@ function CardScreen({ card, busy, canAdjust, onAction, onPromo, onResend, onAdju
           <label className="field"><span>{money ? "Valor (R$)" : card.type === "stamps" ? "Selos" : card.type === "multipass" ? "Visitas" : "Pontos"}</span>
             <input className="input" inputMode="decimal" value={adjVal} onChange={(e) => setAdjVal(e.target.value)} required /></label>
           <label className="field"><span>Motivo</span><input className="input" value={adjNote} onChange={(e) => setAdjNote(e.target.value)} required placeholder="Ex.: compensação por atraso" /></label>
-          <button className="btn primary" disabled={busy}>Adicionar</button>
+          <StatusButton tone="earn" disabled={busy} phase={phaseOf("adjust")}>Adicionar</StatusButton>
         </form>
       )}
     </div>
   );
 }
 
-function AmountScreen({ card, op, busy, onBack, onConfirm }: { card: SCard; op: string; busy: boolean; onBack: () => void; onConfirm: (amount: number, redeem: number) => void }) {
+function AmountScreen({ card, op, busy, phase, onBack, onConfirm }: { card: SCard; op: string; busy: boolean; phase: Phase; onBack: () => void; onConfirm: (amount: number, redeem: number) => void }) {
   const [digits, setDigits] = useState("");
   const [redeemOn, setRedeemOn] = useState(false);
   const cents = Number(digits || "0");
@@ -295,9 +302,9 @@ function AmountScreen({ card, op, busy, onBack, onConfirm }: { card: SCard; op: 
         <label className="check panel"><input type="checkbox" checked={redeemOn} onChange={(e) => setRedeemOn(e.target.checked)} />
           <span>Usar cashback nesta compra ({brl(maxRedeem)} disponível para abater)</span></label>
       )}
-      <button className="btn primary big" disabled={busy || (!optional && cents <= 0)} onClick={() => onConfirm(cents, redeemOn ? maxRedeem : 0)}>
-        {busy ? "Lançando…" : cents === 0 && optional ? "Lançar sem valor" : "Confirmar"}
-      </button>
+      <StatusButton tone={toneOf(op)} className="big" phase={phase} disabled={busy || (!optional && cents <= 0)} onClick={() => onConfirm(cents, redeemOn ? maxRedeem : 0)}>
+        {cents === 0 && optional ? "Lançar sem valor" : op === "purchase" ? "Confirmar compra" : op === "gift_load" ? "Confirmar carga" : "Confirmar uso do saldo"}
+      </StatusButton>
       <button className="btn" onClick={onBack}>Voltar</button>
     </div>
   );
@@ -308,14 +315,18 @@ function Kiosk({ theme }: { theme: { className: string; style: React.CSSProperti
   const [res, setRes] = useState<{ name: string; message: string; view?: PassView }[] | null>(null);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<Phase>("idle");
   useEffect(() => { if (res || err) { const t = setTimeout(() => { setRes(null); setErr(""); setDigits(""); }, 8000); return () => clearTimeout(t); } }, [res, err]);
   const press = (k: string) => setDigits((d) => (k === "⌫" ? d.slice(0, -1) : (d + k).slice(0, 11)));
   const masked = digits.replace(/^(\d{2})(\d)/, "($1) $2").replace(/(\d{5})(\d{1,4})$/, "$1-$2");
   async function go() {
-    setBusy(true); setErr("");
-    try { setRes((await api<{ results: any[] }>("/api/scanner/kiosk", { phone: digits })).results); }
-    catch (e) { setErr((e as Error).message); }
-    setBusy(false);
+    setBusy(true); setErr(""); setPhase("loading");
+    try {
+      const r = await api<{ results: any[] }>("/api/scanner/kiosk", { phone: digits });
+      setPhase("success"); beep(); await sleep(SUCCESS_MS);
+      setRes(r.results);
+    } catch (e) { setErr((e as Error).message); }
+    setPhase("idle"); setBusy(false);
   }
   return (
     <main {...theme}>
@@ -338,7 +349,7 @@ function Kiosk({ theme }: { theme: { className: string; style: React.CSSProperti
             <div className="keypad">
               {["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "⌫"].map((k, i) => k ? <button key={i} onClick={() => press(k)} aria-label={k === "⌫" ? "Apagar" : k}>{k}</button> : <span key={i} />)}
             </div>
-            <button className="btn primary big" disabled={busy || digits.length < 10} onClick={go}>Confirmar</button>
+            <StatusButton tone="earn" className="big" phase={phase} disabled={busy || digits.length < 10} onClick={go}>Confirmar</StatusButton>
           </>
         )}
       </div>
