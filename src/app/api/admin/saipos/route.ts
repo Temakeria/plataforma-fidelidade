@@ -20,6 +20,17 @@ export const POST = route(async (req: Request) => {
   const m = await requireManager("manage_settings");
   const b = await req.json();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.date ?? ""))) return fail("Data inválida (AAAA-MM-DD).");
-  const result = await syncSaipos(m.company_id, b.date, Array.isArray(b.sales) ? b.sales : undefined);
-  return json({ result });
+  try {
+    const result = await syncSaipos(m.company_id, b.date, Array.isArray(b.sales) ? b.sales : undefined);
+    return json({ result });
+  } catch (e) {
+    // Mostra o motivo real (token inválido, cartão não escolhido, Saipos fora do ar…)
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error("saipos sync", msg);
+    const friendly = /Saipos 40[13]/.test(msg) ? `Token recusado pela Saipos. ${msg}`
+      : /timeout|aborted/i.test(msg) ? "A Saipos demorou demais para responder. Tente de novo."
+      : /fetch failed|ENOTFOUND|ECONNREFUSED/i.test(msg) ? "Não consegui conectar na Saipos."
+      : msg;
+    return fail(friendly, 502);
+  }
 });
