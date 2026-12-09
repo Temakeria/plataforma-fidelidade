@@ -89,12 +89,25 @@ async function callSaipos(path: string, query: Record<string, string | number>, 
 
 const clean = (t: string) => String(t).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
 
-/** Vendas de um turno (shift_date), paginando de 1.000 em 1.000. */
+/** A Saipos às vezes responde 502/503/504 quando está sobrecarregada: tenta de novo com espera. */
+async function callWithRetry(query: Record<string, string | number>, auth: string) {
+  const waits = [2000, 5000, 10000];
+  let r = await callSaipos("search_sales", query, auth);
+  for (const w of waits) {
+    if (![429, 500, 502, 503, 504].includes(r.status)) break;
+    await new Promise((res) => setTimeout(res, w));
+    r = await callSaipos("search_sales", query, auth);
+  }
+  return r;
+}
+
+/** Vendas de um turno (shift_date), paginando. */
 export async function fetchSales(token: string, shiftDate: string) {
   const t = token.trim();
   // A documentação não diz o formato do cabeçalho: tenta "Bearer <token>" e, se recusar, o token puro.
   const authOptions = /^bearer\s/i.test(t) ? [t] : [`Bearer ${t}`, t];
-  const limit = 1000;
+  // Páginas de 300 (padrão da Saipos): páginas grandes da rede toda estouram o tempo do servidor deles.
+  const limit = 300;
   const all: Record<string, unknown>[] = [];
   let auth = authOptions[0];
   for (let offset = 0; offset < 50000; offset += limit) {
@@ -105,9 +118,9 @@ export async function fetchSales(token: string, shiftDate: string) {
       p_limit: limit,
       p_offset: offset,
     };
-    let r = await callSaipos("search_sales", query, auth);
+    let r = await callWithRetry(query, auth);
     if (offset === 0 && (r.status === 401 || r.status === 403) && authOptions.length > 1) {
-      const alt = await callSaipos("search_sales", query, authOptions[1]);
+      const alt = await callWithRetry(query, authOptions[1]);
       if (alt.status >= 200 && alt.status < 300) { r = alt; auth = authOptions[1]; }
     }
     if (r.status < 200 || r.status >= 300) throw new Error(`Saipos ${r.status}: ${clean(r.text)}`);
