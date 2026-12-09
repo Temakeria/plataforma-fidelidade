@@ -211,3 +211,25 @@ textarea.input { min-height: 80px; resize: vertical; }
   .no-print { display: none !important; }
   body { background: #fff; }
 }
+
+/* botões de operação: verde = acumular/carregar, vermelho = usar/resgatar */
+.btn.earn, .scanner .btn.earn { background: #16A34A; border-color: #16A34A; color: #fff; }
+.btn.earn:hover, .scanner .btn.earn:hover { background: #15803D; border-color: #15803D; }
+.btn.spend, .scanner .btn.spend { background: #DC2626; border-color: #DC2626; color: #fff; }
+.btn.spend:hover, .scanner .btn.spend:hover { background: #B91C1C; border-color: #B91C1C; }
+
+/* efeito spinner → check */
+.sbtn { position: relative; transition: transform .15s ease, background-color .2s ease; }
+.sbtn:active:not(:disabled) { transform: scale(.97); }
+.sbtn:not([data-phase="idle"]):disabled { opacity: 1; cursor: default; }
+.sbtn:not([data-phase="idle"]) .sbtn-label { visibility: hidden; }
+.sbtn-icon { position: absolute; inset: 0; display: grid; place-items: center; }
+.sbtn-spin { width: 24px; height: 24px; border-radius: 50%; border: 3px solid rgba(255,255,255,.35); border-top-color: #fff; animation: sbtn-spin .7s linear infinite; }
+.sbtn-check { width: 30px; height: 30px; fill: none; stroke: #fff; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round;
+  stroke-dasharray: 24; stroke-dashoffset: 24; animation: sbtn-draw .35s ease-out forwards; }
+.sbtn[data-phase="success"] { animation: sbtn-pop .35s ease-out; }
+@keyframes sbtn-spin { to { transform: rotate(360deg); } }
+@keyframes sbtn-draw { to { stroke-dashoffset: 0; } }
+@keyframes sbtn-pop { 0% { transform: scale(1); } 45% { transform: scale(1.04); } 100% { transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .sbtn[data-phase="success"] { animation: none; } .sbtn-check { animation-duration: .01s; } }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
