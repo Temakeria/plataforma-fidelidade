@@ -45,15 +45,38 @@ export function extractSale(sale: Record<string, unknown>, cfg: Partial<SaiposCo
   };
 }
 
-export async function fetchSales(token: string, shiftDate: string) {
+/** Chama a Saipos. Com SAIPOS_PROXY_SECRET definido, passa pela função saipos-proxy do
+ *  Supabase executada em São Paulo (a Saipos bloqueia servidores fora do Brasil). */
+async function callSaipos(token: string, body: unknown): Promise<{ status: number; text: string }> {
+  const secret = process.env.SAIPOS_PROXY_SECRET;
+  if (secret) {
+    const url = process.env.SAIPOS_PROXY_URL || `${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/saipos-proxy`;
+    const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-region": "sa-east-1", "x-proxy-secret": secret, apikey: anon, Authorization: `Bearer ${anon}` },
+      body: JSON.stringify({ token, body }),
+      signal: AbortSignal.timeout(40000),
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`Ponte Saipos (Supabase) ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const r = (await res.json()) as { status: number; body: string };
+    if (r.status === 0) throw new Error(`Não consegui conectar na Saipos: ${r.body.slice(0, 200)}`);
+    return { status: r.status, text: r.body };
+  }
   const res = await fetch("https://data.saipos.io/v1/search_sales", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ shift_date: shiftDate, include_items: false }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(30000),
+    cache: "no-store",
   });
-  if (!res.ok) throw new Error(`Saipos ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const text = await res.text();
+  return { status: res.status, text: await res.text() };
+}
+
+export async function fetchSales(token: string, shiftDate: string) {
+  const { status, text } = await callSaipos(token, { shift_date: shiftDate, include_items: false });
+  if (status < 200 || status >= 300) throw new Error(`Saipos ${status}: ${text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200)}`);
   let data: { sales?: unknown; data?: unknown } | unknown[];
   try { data = JSON.parse(text); } catch { throw new Error(`Saipos respondeu algo inesperado: ${text.slice(0, 200)}`); }
   const list = Array.isArray(data) ? data : Array.isArray(data.sales) ? data.sales : Array.isArray(data.data) ? data.data : null;
