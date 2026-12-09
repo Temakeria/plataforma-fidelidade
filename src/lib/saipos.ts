@@ -1,5 +1,5 @@
 // Crédito automático pelas vendas do Saipos.
-// Usa o mesmo endpoint do resumo diário: POST https://data.saipos.io/v1/search_sales {shift_date}.
+// API de dados da Saipos: GET https://data.saipos.io/v1/search_sales (filtro por shift_date).
 // A venda é ligada ao cliente pelo CPF informado na nota (CPF na nota). Cada venda
 // é lançada uma única vez (external_ref = "saipos:<id da venda>").
 import { db } from "./supabase";
@@ -18,7 +18,7 @@ export interface SaiposConfig {
 }
 
 const DEFAULT_DOC_PATHS = [
-  "customer.cpf", "customer.document", "customer.cpf_cnpj", "cpf", "document",
+  "customer.cpf_cnpj", "customer.cpf", "customer.document", "customer.cpf_cnpj", "cpf", "document",
   "cpf_cnpj", "customer_document", "nfce.cpf", "fiscal.cpf", "client.cpf",
 ];
 
@@ -45,9 +45,9 @@ export function extractSale(sale: Record<string, unknown>, cfg: Partial<SaiposCo
   };
 }
 
-/** Chama a Saipos. Com SAIPOS_PROXY_SECRET definido, passa pela função saipos-proxy do
- *  Supabase executada em São Paulo (a Saipos bloqueia servidores fora do Brasil). */
-async function callSaipos(token: string, body: unknown): Promise<{ status: number; text: string }> {
+/** Consulta a API de dados da Saipos (GET https://data.saipos.io/v1/<path>?...).
+ *  Com SAIPOS_PROXY_SECRET definido, passa pela função saipos-proxy do Supabase em São Paulo. */
+async function callSaipos(path: string, query: Record<string, string | number>, auth: string): Promise<{ status: number; text: string }> {
   const secret = process.env.SAIPOS_PROXY_SECRET;
   if (secret) {
     const url = process.env.SAIPOS_PROXY_URL || `${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/saipos-proxy`;
@@ -56,33 +56,58 @@ async function callSaipos(token: string, body: unknown): Promise<{ status: numbe
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-region": "sa-east-1", "x-proxy-secret": secret, ...(apikey ? { apikey } : {}) },
-      body: JSON.stringify({ token, body }),
+      body: JSON.stringify({ path, query, auth }),
       signal: AbortSignal.timeout(40000),
       cache: "no-store",
     });
-    if (!res.ok) throw new Error(`Ponte Saipos (Supabase) ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const r = (await res.json()) as { status: number; body: string };
+    const raw = await res.text();
+    if (!res.ok) throw new Error(`Ponte Saipos (Supabase) ${res.status}: ${raw.slice(0, 200)}`);
+    let r: { status?: number; body?: string };
+    try { r = JSON.parse(raw); } catch { r = {}; }
+    if (typeof r.status !== "number" || typeof r.body !== "string")
+      throw new Error(`A função saipos-proxy do Supabase não está com o código atual da ponte. Resposta: ${raw.slice(0, 150)}`);
     if (r.status === 0) throw new Error(`Não consegui conectar na Saipos: ${r.body.slice(0, 200)}`);
     return { status: r.status, text: r.body };
   }
-  const res = await fetch("https://data.saipos.io/v1/search_sales", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30000),
-    cache: "no-store",
-  });
+  const u = new URL(`https://data.saipos.io/v1/${path}`);
+  for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v));
+  const res = await fetch(u, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(30000), cache: "no-store" });
   return { status: res.status, text: await res.text() };
 }
 
+const clean = (t: string) => String(t).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+
+/** Vendas de um turno (shift_date), paginando de 1.000 em 1.000. */
 export async function fetchSales(token: string, shiftDate: string) {
-  const { status, text } = await callSaipos(token, { shift_date: shiftDate, include_items: false });
-  if (status < 200 || status >= 300) throw new Error(`Saipos ${status}: ${text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200)}`);
-  let data: { sales?: unknown; data?: unknown } | unknown[];
-  try { data = JSON.parse(text); } catch { throw new Error(`Saipos respondeu algo inesperado: ${text.slice(0, 200)}`); }
-  const list = Array.isArray(data) ? data : Array.isArray(data.sales) ? data.sales : Array.isArray(data.data) ? data.data : null;
-  if (!list) throw new Error(`Resposta da Saipos sem lista de vendas: ${text.slice(0, 200)}`);
-  return list as Record<string, unknown>[];
+  const t = token.trim();
+  // A documentação não diz o formato do cabeçalho: tenta "Bearer <token>" e, se recusar, o token puro.
+  const authOptions = /^bearer\s/i.test(t) ? [t] : [`Bearer ${t}`, t];
+  const limit = 1000;
+  const all: Record<string, unknown>[] = [];
+  let auth = authOptions[0];
+  for (let offset = 0; offset < 50000; offset += limit) {
+    const query = {
+      p_date_column_filter: "shift_date",
+      p_filter_date_start: `${shiftDate}T00:00:00`,
+      p_filter_date_end: `${shiftDate}T23:59:59`,
+      p_limit: limit,
+      p_offset: offset,
+    };
+    let r = await callSaipos("search_sales", query, auth);
+    if (offset === 0 && (r.status === 401 || r.status === 403) && authOptions.length > 1) {
+      const alt = await callSaipos("search_sales", query, authOptions[1]);
+      if (alt.status >= 200 && alt.status < 300) { r = alt; auth = authOptions[1]; }
+    }
+    if (r.status < 200 || r.status >= 300) throw new Error(`Saipos ${r.status}: ${clean(r.text)}`);
+    let data: unknown;
+    try { data = JSON.parse(r.text); } catch { throw new Error(`Saipos respondeu algo inesperado: ${clean(r.text)}`); }
+    const d = data as { sales?: unknown; data?: unknown };
+    const page = Array.isArray(data) ? data : Array.isArray(d.sales) ? d.sales : Array.isArray(d.data) ? d.data : null;
+    if (!page) throw new Error(`Resposta da Saipos sem lista de vendas: ${clean(r.text)}`);
+    all.push(...(page as Record<string, unknown>[]));
+    if (page.length < limit) break;
+  }
+  return all;
 }
 
 /** Processa um dia de vendas. Seguro para rodar várias vezes. */
