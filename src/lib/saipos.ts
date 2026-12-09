@@ -51,10 +51,11 @@ async function callSaipos(token: string, body: unknown): Promise<{ status: numbe
   const secret = process.env.SAIPOS_PROXY_SECRET;
   if (secret) {
     const url = process.env.SAIPOS_PROXY_URL || `${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/saipos-proxy`;
-    const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
+    // Chave publishable (sb_publishable_…) do Supabase: as Edge Functions novas não aceitam a anon antiga.
+    const apikey = process.env.SAIPOS_PROXY_APIKEY;
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-region": "sa-east-1", "x-proxy-secret": secret, apikey: anon, Authorization: `Bearer ${anon}` },
+      headers: { "Content-Type": "application/json", "x-region": "sa-east-1", "x-proxy-secret": secret, ...(apikey ? { apikey } : {}) },
       body: JSON.stringify({ token, body }),
       signal: AbortSignal.timeout(40000),
       cache: "no-store",
