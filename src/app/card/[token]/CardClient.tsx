@@ -1,8 +1,9 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Pass from "@/components/Pass";
 import type { PassView } from "@/lib/view";
 import { api, brl, fmtDate, TX_LABELS } from "@/lib/client";
+import StatusButton, { type Phase } from "@/components/StatusButton";
 
 interface Tx { kind: string; balance_delta: number; stamps_delta: number; visits_delta: number; purchase_amount: number | null; created_at: string; meta: any }
 
@@ -30,6 +31,7 @@ export default function CardClient(p: {
   terms: string; issuer: { name: string; email: string; phone: string } | null;
   referral: { url: string; referrerBonus: number; refereeBonus: number } | null;
   stores: { id: string; name: string }[]; vapidKey: string;
+  receiptScan: { days: number; pending: number } | null;
 }) {
   const [view, setView] = useState(p.view);
   const [history, setHistory] = useState(p.history);
@@ -52,22 +54,23 @@ export default function CardClient(p: {
     return () => window.removeEventListener("beforeinstallprompt", h);
   }, []);
 
+  const refresh = useCallback(async () => {
+    try {
+      const r = await api<{ view: PassView; history: Tx[] }>(`/api/card/${p.token}`);
+      const filled = r.view.stamps?.filled ?? 0;
+      if (filled > lastStamps.current) setNewStamps(filled - lastStamps.current);
+      lastStamps.current = filled;
+      setView(r.view); setHistory(r.history);
+    } catch { /* offline */ }
+  }, [p.token]);
+
   // atualiza enquanto o cliente está no caixa
   useEffect(() => {
-    const tick = async () => {
-      if (document.hidden) return;
-      try {
-        const r = await api<{ view: PassView; history: Tx[] }>(`/api/card/${p.token}`);
-        const filled = r.view.stamps?.filled ?? 0;
-        if (filled > lastStamps.current) setNewStamps(filled - lastStamps.current);
-        lastStamps.current = filled;
-        setView(r.view); setHistory(r.history);
-      } catch { /* offline */ }
-    };
+    const tick = async () => { if (!document.hidden) await refresh(); };
     const id = setInterval(tick, 12000);
     document.addEventListener("visibilitychange", tick);
     return () => { clearInterval(id); document.removeEventListener("visibilitychange", tick); };
-  }, [p.token]);
+  }, [refresh]);
 
   async function enablePush() {
     try {
@@ -84,6 +87,8 @@ export default function CardClient(p: {
     <>
       {p.isNew && <div className="alert success">Pronto! Seu cartão foi criado. Salve na tela inicial para ter sempre à mão.</div>}
       <Pass view={view} newStamps={newStamps} />
+
+      {p.receiptScan && <ReceiptScan token={p.token} days={p.receiptScan.days} pending={p.receiptScan.pending} onCredited={refresh} />}
 
       {!standalone && (
         <div className="sheet stack">
@@ -205,6 +210,80 @@ function Feedback({ token, stores, links }: { token: string; stores: { id: strin
           <button className="btn primary" onClick={send}>Enviar avaliação</button>
         </>
       )}
+    </div>
+  );
+}
+
+/** Cliente escaneia o QR do cupom fiscal (NFC-e) para ganhar o cashback da compra. */
+function ReceiptScan({ token, days, pending, onCredited }: { token: string; days: number; pending: number; onCredited: () => void }) {
+  const [mode, setMode] = useState<"idle" | "camera" | "type">("idle");
+  const [typed, setTyped] = useState("");
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [result, setResult] = useState<{ status: string; message: string } | null>(null);
+  const [camErr, setCamErr] = useState("");
+  const [waiting, setWaiting] = useState(pending);
+
+  const send = useCallback(async (code: string) => {
+    setResult(null); setPhase("loading");
+    try {
+      const r = await api<{ status: string; message: string }>(`/api/card/${token}/receipt`, { code });
+      if (r.status === "rejected") { setPhase("idle"); setResult(r); return; }
+      setPhase("success");
+      await new Promise((res) => setTimeout(res, 900));
+      setPhase("idle"); setMode("idle"); setTyped(""); setResult(r);
+      if (r.status === "credited") onCredited(); else setWaiting((n) => n + 1);
+    } catch (e) { setPhase("idle"); setResult({ status: "rejected", message: (e as Error).message }); }
+  }, [token, onCredited]);
+
+  useEffect(() => {
+    if (mode !== "camera") return;
+    let stopped = false;
+    let q: any = null;
+    setCamErr("");
+    import("html5-qrcode").then(({ Html5Qrcode }) => {
+      if (stopped) return;
+      q = new Html5Qrcode("receipt-reader");
+      q.start({ facingMode: "environment" }, { fps: 12, qrbox: { width: 250, height: 250 } }, (text: string) => {
+        if (stopped) return;
+        stopped = true;
+        navigator.vibrate?.(60);
+        q.stop().catch(() => {}).finally(() => { setMode("idle"); send(text); });
+      }, () => {}).catch(() => setCamErr("Não consegui abrir a câmera. Libere o acesso nas configurações do navegador ou digite a chave."));
+    });
+    return () => { stopped = true; if (q?.isScanning) q.stop().catch(() => {}); };
+  }, [mode, send]);
+
+  const digits = typed.replace(/\D/g, "");
+  return (
+    <div className="sheet stack">
+      <div>
+        <h2>Ganhe cashback com o cupom fiscal</h2>
+        <p className="small mute">Escaneie o QR code da nota fiscal (NFC-e) em até {days} dia{days > 1 ? "s" : ""} depois da compra.</p>
+      </div>
+      {result && (
+        <div className={`alert ${result.status === "credited" ? "success" : result.status === "pending" ? "info" : "error"}`} role="status">{result.message}</div>
+      )}
+      {mode === "camera" ? (
+        <>
+          <div id="receipt-reader" className="receipt-reader" />
+          {camErr && <div className="alert error">{camErr}</div>}
+          <button className="btn" onClick={() => setMode("idle")}>Cancelar</button>
+        </>
+      ) : mode === "type" ? (
+        <form className="stack" onSubmit={(e) => { e.preventDefault(); if (digits.length === 44) send(digits); }}>
+          <label className="field"><span>Chave de acesso (44 números, no rodapé do cupom)</span>
+            <input className="input num" inputMode="numeric" autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="0000 0000 0000 …" /></label>
+          <span className="small mute">{digits.length}/44</span>
+          <StatusButton tone="earn" phase={phase} disabled={digits.length !== 44}>Enviar cupom</StatusButton>
+          <button type="button" className="btn ghost" onClick={() => setMode("idle")}>Voltar</button>
+        </form>
+      ) : (
+        <>
+          <StatusButton tone="earn" className="big" phase={phase} onClick={() => { setResult(null); setMode("camera"); }}>Escanear cupom fiscal</StatusButton>
+          <button className="btn ghost small" onClick={() => { setResult(null); setMode("type"); }}>Prefiro digitar a chave de acesso</button>
+        </>
+      )}
+      {waiting > 0 && <p className="small mute">{waiting === 1 ? "1 cupom aguardando" : `${waiting} cupons aguardando`} a loja enviar a venda. O cashback entra em até 30 minutos.</p>}
     </div>
   );
 }

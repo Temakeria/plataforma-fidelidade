@@ -57,7 +57,7 @@ function Saipos() {
   const [busy, setBusy] = useState(false);
   const cfg = data?.settings.saipos ?? {};
   const [v, setV] = useState<any>(null);
-  useEffect(() => { if (data) setV({ enabled: false, includeDelivery: false, templateSlug: "", token: "", ...cfg, documentPaths: (cfg.documentPaths ?? []).join(", ") }); }, [data]);
+  useEffect(() => { if (data) setV({ enabled: false, includeDelivery: false, templateSlug: "", token: "", receiptScan: true, receiptDays: 3, ...cfg, documentPaths: (cfg.documentPaths ?? []).join(", ") }); }, [data]);
 
   async function run(test: boolean) {
     setBusy(true);
@@ -65,7 +65,7 @@ function Saipos() {
       let sales;
       if (test) { const j = JSON.parse(sample); sales = Array.isArray(j) ? j : j.sales; }
       const r = await api<any>("/api/admin/saipos", { date, sales });
-      n.ok(`Vendas: ${r.result.sales} · creditadas: ${r.result.credited} · sem CPF: ${r.result.noDocument} · CPF sem cartão: ${r.result.noCustomer} · já lançadas: ${r.result.duplicate}`);
+      n.ok(`Vendas: ${r.result.sales} · creditadas: ${r.result.credited} · sem CPF: ${r.result.noDocument} · CPF sem cartão: ${r.result.noCustomer} · já lançadas: ${r.result.duplicate}${r.result.receipts != null ? ` · cupons fiscais lidos: ${r.result.receipts}` : ""}${r.result.receiptCredited ? ` · cupons creditados: ${r.result.receiptCredited}` : ""}`);
       reload();
     } catch (e) { n.err(e); }
     setBusy(false);
@@ -83,6 +83,12 @@ function Saipos() {
           <Field label="Onde está o CPF na venda (avançado)" hint="Deixe vazio para detectar automaticamente. Ex.: customer.cpf"><input className="input" value={v.documentPaths} onChange={(e) => setV({ ...v, documentPaths: e.target.value })} /></Field>
         </div>
         <label className="check"><input type="checkbox" checked={!!v.includeDelivery} onChange={(e) => setV({ ...v, includeDelivery: e.target.checked })} />Incluir vendas de delivery</label>
+        <label className="check"><input type="checkbox" checked={!!v.receiptScan} onChange={(e) => setV({ ...v, receiptScan: e.target.checked })} />Cliente pode escanear o QR do cupom fiscal para ganhar o cashback</label>
+        {v.receiptScan && (
+          <Field label="Prazo para escanear o cupom (dias)" hint="Depois disso o cupom não vale mais. Cada cupom vale uma vez só.">
+            <input className="input" type="number" min={1} max={30} style={{ width: 120 }} value={v.receiptDays ?? 3} onChange={(e) => setV({ ...v, receiptDays: Number(e.target.value) })} />
+          </Field>
+        )}
         <label className="check"><input type="checkbox" checked={!!v.enabled} onChange={(e) => setV({ ...v, enabled: e.target.checked })} />Integração ligada</label>
         <div><button className="btn primary" onClick={() => save("saipos", { ...v, documentPaths: v.documentPaths ? v.documentPaths.split(",").map((s: string) => s.trim()).filter(Boolean) : [] })}>Salvar</button></div>
       </section>

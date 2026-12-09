@@ -1,5 +1,6 @@
 // Tarefas periódicas. Chamadas por /api/cron/<tarefa> (Vercel Cron, cron-job.org ou pg_cron).
 // Rodam para todas as empresas ATIVAS, sempre com os dados de cada empresa separados.
+import { expireClaims } from "./receipts";
 import { db } from "./supabase";
 import { deliver, getSetting } from "./notify";
 import { CARD_SELECT, loadCard, runOperation, renderMessage, senderName, type FullCard } from "./cards";
@@ -149,6 +150,7 @@ export async function runSaipos() {
     } catch (e) {
       results[companyId] = { error: (e as Error).message }; // erro de uma empresa não para as outras
     }
+    try { await expireClaims(companyId); } catch (e) { console.error("expireClaims", companyId, e); }
   }
   return results;
 }

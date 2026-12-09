@@ -4,6 +4,7 @@ import { passViewOf } from "@/lib/view";
 import { activePromotion } from "@/lib/promotions";
 import { brandVars } from "@/lib/brand";
 import { db } from "@/lib/supabase";
+import { receiptConfig } from "@/lib/receipts";
 import CardClient from "./CardClient";
 
 export const dynamic = "force-dynamic";
@@ -37,6 +38,11 @@ export default async function CardPage({ params, searchParams }: { params: { tok
     .select("kind, balance_delta, stamps_delta, visits_delta, purchase_amount, created_at, meta")
     .eq("card_id", card.id).neq("kind", "tier_change").order("created_at", { ascending: false }).limit(15);
   const { data: stores } = await db().from("stores").select("id, name").eq("company_id", card.company_id).eq("active", true).order("name");
+  const rc = await receiptConfig(card.company_id);
+  const receiptScan = rc.enabled && rc.templateSlug === t.slug && card.status === "active";
+  const { data: pendingReceipts } = receiptScan
+    ? await db().from("receipt_claims").select("created_at").eq("card_id", card.id).eq("status", "pending")
+    : { data: [] };
 
   return (
     <main className="client branded" style={brandVars(card.company.brand) as React.CSSProperties}>
@@ -57,6 +63,7 @@ export default async function CardPage({ params, searchParams }: { params: { tok
             referrerBonus: t.settings.referral.referrerBonus, refereeBonus: t.settings.referral.refereeBonus,
           } : null}
           stores={stores ?? []}
+          receiptScan={receiptScan ? { days: rc.days, pending: pendingReceipts?.length ?? 0 } : null}
           vapidKey={process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ?? ""}
         />
       </div>

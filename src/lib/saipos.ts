@@ -5,6 +5,7 @@
 import { db } from "./supabase";
 import { getSetting } from "./notify";
 import { runOperation } from "./cards";
+import { processPendingClaims } from "./receipts";
 import { onlyDigits, isValidCpf } from "./util";
 
 export interface SaiposConfig {
@@ -15,6 +16,15 @@ export interface SaiposConfig {
   amountPath?: string;             // valor total
   enabled: boolean;
   includeDelivery?: boolean;
+  receiptScan?: boolean;           // cliente pode escanear o QR do cupom fiscal
+  receiptDays?: number;            // prazo para escanear (dias)
+}
+
+/** Datas da Saipos vêm sem fuso: são horário de Brasília. */
+function spTime(v: unknown): string | null {
+  if (typeof v !== "string" || !v) return null;
+  const iso = v.includes("T") ? v : v.replace(" ", "T");
+  return /[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}-03:00`;
 }
 
 const DEFAULT_DOC_PATHS = [
@@ -40,7 +50,9 @@ export function extractSale(sale: Record<string, unknown>, cfg: Partial<SaiposCo
     amountCents: Math.round(amount * 100),
     canceled: sale.canceled === "Y" || sale.canceled === true,
     saleType: Number(sale.id_sale_type ?? 0),
-    createdAt: (sale.created_at as string) ?? null,
+    createdAt: spTime(sale.created_at),
+    shiftDate: typeof sale.shift_date === "string" ? sale.shift_date.slice(0, 10) : null,
+    accessKey: (() => { const k = onlyDigits(String(pick(sale, "nfce.chave_acesso") ?? "")); return k.length === 44 ? k : null; })(),
     document,
   };
 }
@@ -124,6 +136,20 @@ export async function syncSaipos(companyId: string, shiftDate: string, salesOver
   const sales = salesOverride ?? await fetchSales(cfg.token, shiftDate);
   const out = { date: shiftDate, sales: sales.length, credited: 0, duplicate: 0, noDocument: 0, noCustomer: 0, canceled: 0, errors: 0, delivery: 0 };
 
+  // Índice pela chave da NFC-e, para o cliente escanear o cupom fiscal.
+  const receiptRows: Record<string, unknown>[] = [];
+  for (const raw of sales) {
+    const s = extractSale(raw, cfg);
+    if (!s.id || !s.accessKey) continue;
+    if (!cfg.includeDelivery && s.saleType === 1) continue;
+    receiptRows.push({
+      company_id: companyId, access_key: s.accessKey, external_ref: `saipos:${s.id}`, store_id: storeMap.get(s.storeId) ?? null,
+      amount: s.amountCents, shift_date: s.shiftDate ?? shiftDate, sale_at: s.createdAt, canceled: s.canceled, updated_at: new Date().toISOString(),
+    });
+  }
+  for (let i = 0; i < receiptRows.length; i += 500)
+    await db().from("saipos_sales").upsert(receiptRows.slice(i, i + 500), { onConflict: "company_id,access_key" });
+
   for (const raw of sales) {
     const s = extractSale(raw, cfg);
     if (!s.id) continue;
@@ -152,6 +178,9 @@ export async function syncSaipos(companyId: string, shiftDate: string, salesOver
       else { out.errors++; console.error("saipos", ref, e); }
     }
   }
+
+  const receipts = await processPendingClaims(companyId, receiptRows.map((r) => r.access_key as string));
+  Object.assign(out, { receipts: receiptRows.length, receiptCredited: receipts.credited, receiptRejected: receipts.rejected });
 
   for (const st of stores ?? [])
     await db().from("saipos_sync").upsert({ store_id: st.id, company_id: companyId, last_shift_date: shiftDate, last_run_at: new Date().toISOString(), last_result: out });
