@@ -121,9 +121,13 @@ async function fetchPage(token: string, column: "shift_date" | "updated_at" | "c
   }
   if (r.status < 200 || r.status >= 300) throw new Error(`Saipos ${r.status}: ${clean(r.text)}`);
   authCache.set(t, auth);
+  if (!r.text.trim()) return [];
   let data: unknown;
   try { data = JSON.parse(r.text); } catch { throw new Error(`Saipos respondeu algo inesperado: ${clean(r.text)}`); }
+  // Janela sem vendas: a Saipos responde "null" (ou vazio) em vez de uma lista.
+  if (data === null || data === "" || (typeof data === "object" && !Array.isArray(data) && Object.keys(data as object).length === 0)) return [];
   const d = data as { sales?: unknown; data?: unknown };
+  if (d.sales === null || d.data === null) return [];
   const page = Array.isArray(data) ? data : Array.isArray(d.sales) ? d.sales : Array.isArray(d.data) ? d.data : null;
   if (!page) throw new Error(`Resposta da Saipos sem lista de vendas: ${clean(r.text)}`);
   return page as Record<string, unknown>[];
