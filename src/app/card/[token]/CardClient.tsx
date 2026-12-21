@@ -38,6 +38,7 @@ export default function CardClient(p: {
   const [newStamps, setNewStamps] = useState(0);
   const [pushState, setPushState] = useState<"unknown" | "on" | "off" | "unsupported" | "denied">("unknown");
   const [installEvt, setInstallEvt] = useState<any>(null);
+  const [pushErr, setPushErr] = useState("");
   const [isIos, setIsIos] = useState(false);
   const [standalone, setStandalone] = useState(true);
   const lastStamps = useRef(p.view.stamps?.filled ?? 0);
@@ -50,7 +51,12 @@ export default function CardClient(p: {
     window.addEventListener("beforeinstallprompt", h);
     if (!("PushManager" in window) || !("Notification" in window)) setPushState("unsupported");
     else if (Notification.permission === "denied") setPushState("denied");
-    else navigator.serviceWorker?.ready.then((r) => r.pushManager.getSubscription()).then((s) => setPushState(s ? "on" : "off")).catch(() => setPushState("off"));
+    else {
+      // Se o service worker demorar a ficar pronto (comum no iPhone), mostra o botão mesmo assim.
+      const t = setTimeout(() => setPushState((st) => (st === "unknown" ? "off" : st)), 3000);
+      navigator.serviceWorker?.ready.then((r) => r.pushManager.getSubscription())
+        .then((s) => setPushState(s ? "on" : "off")).catch(() => setPushState("off")).finally(() => clearTimeout(t));
+    }
     return () => window.removeEventListener("beforeinstallprompt", h);
   }, []);
 
@@ -80,7 +86,10 @@ export default function CardClient(p: {
       const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8(p.vapidKey) });
       await api(`/api/card/${p.token}/push`, sub.toJSON());
       setPushState("on");
-    } catch { setPushState("off"); }
+    } catch (e) {
+      setPushState("off");
+      setPushErr(`Não consegui ativar os avisos (${(e as Error)?.message || "erro"}). Feche o cartão, abra de novo pelo ícone e tente outra vez.`);
+    }
   }
 
   return (
@@ -106,7 +115,16 @@ export default function CardClient(p: {
       {pushState === "off" && p.vapidKey && (
         <div className="sheet row">
           <div style={{ flex: 1, minWidth: 180 }}><h3>Avisos do cartão</h3><p className="small mute">Saiba quando ganhar pontos, prêmios e ofertas.</p></div>
-          <button className="btn primary" onClick={enablePush}>Ativar avisos</button>
+          <button className="btn primary" onClick={() => { setPushErr(""); enablePush(); }}>Ativar avisos</button>
+          {pushErr && <div className="alert error" style={{ width: "100%" }}>{pushErr}</div>}
+        </div>
+      )}
+      {pushState === "denied" && p.vapidKey && (
+        <div className="sheet">
+          <h3>Avisos do cartão</h3>
+          <p className="small mute">Os avisos estão bloqueados neste aparelho. {isIos
+            ? <>No iPhone, abra <b>Ajustes → Notificações</b>, toque no ícone deste cartão e ative <b>Permitir notificações</b>.</>
+            : <>Nas configurações do navegador, permita notificações para este site e recarregue a página.</>}</p>
         </div>
       )}
       {pushState === "unsupported" && isIos && !standalone && (
