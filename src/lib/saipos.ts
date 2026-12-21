@@ -59,7 +59,7 @@ export function extractSale(sale: Record<string, unknown>, cfg: Partial<SaiposCo
 
 /** Consulta a API de dados da Saipos (GET https://data.saipos.io/v1/<path>?...).
  *  Com SAIPOS_PROXY_SECRET definido, passa pela função saipos-proxy do Supabase em São Paulo. */
-async function callSaipos(path: string, query: Record<string, string | number>, auth: string): Promise<{ status: number; text: string }> {
+async function callSaipos(path: string, query: Record<string, string | number>, auth: string, timeoutMs = 20000): Promise<{ status: number; text: string }> {
   const secret = process.env.SAIPOS_PROXY_SECRET;
   if (secret) {
     const url = process.env.SAIPOS_PROXY_URL || `${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/saipos-proxy`;
@@ -69,7 +69,7 @@ async function callSaipos(path: string, query: Record<string, string | number>, 
       method: "POST",
       headers: { "Content-Type": "application/json", "x-region": "sa-east-1", "x-proxy-secret": secret, ...(apikey ? { apikey } : {}) },
       body: JSON.stringify({ path, query, auth }),
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(timeoutMs),
       cache: "no-store",
     });
     const raw = await res.text();
@@ -83,26 +83,40 @@ async function callSaipos(path: string, query: Record<string, string | number>, 
   }
   const u = new URL(`https://data.saipos.io/v1/${path}`);
   for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v));
-  const res = await fetch(u, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(20000), cache: "no-store" });
+  const res = await fetch(u, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs), cache: "no-store" });
   return { status: res.status, text: await res.text() };
 }
 
 const clean = (t: string) => String(t).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
 
 const PAGE = 300;          // padrão da Saipos; páginas maiores da rede toda estouram o tempo deles
-const BUDGET_MS = 20000;   // cada chamada ao sistema tem tempo limitado (Netlify): trabalha em fatias
+const BUDGET_MS = 18000;   // cada chamada ao sistema tem tempo limitado (Netlify): trabalha em fatias
+
+/** A Saipos demorou mais do que o tempo que sobra nesta chamada: para aqui e continua na próxima. */
+export class SaiposSlow extends Error {}
 
 type Query = Record<string, string | number>;
 const authCache = new Map<string, string>();
 
 /** A Saipos às vezes responde 429/5xx quando está sobrecarregada: tenta de novo, sem passar do prazo. */
 async function callWithRetry(query: Query, auth: string, deadline: number) {
-  let r = await callSaipos("search_sales", query, auth);
+  // Cada chamada só pode usar o tempo que sobra até o prazo (com folga), para nunca estourar o limite do Netlify.
+  const once = async () => {
+    const left = deadline - Date.now() - 2500;
+    if (left < 4000) throw new SaiposSlow("sem tempo nesta chamada");
+    try { return await callSaipos("search_sales", query, auth, Math.min(20000, left)); }
+    catch (e) {
+      const name = (e as Error)?.name;
+      if (name === "TimeoutError" || name === "AbortError" || /aborted|timeout/i.test(String((e as Error)?.message))) throw new SaiposSlow("Saipos demorou");
+      throw e;
+    }
+  };
+  let r = await once();
   for (const w of [1500, 4000]) {
     if (![429, 500, 502, 503, 504].includes(r.status)) break;
-    if (Date.now() + w + 8000 > deadline) break;
+    if (Date.now() + w + 8000 > deadline) throw new SaiposSlow("Saipos sobrecarregada");
     await new Promise((res) => setTimeout(res, w));
-    r = await callSaipos("search_sales", query, auth);
+    r = await once();
   }
   return r;
 }
@@ -250,17 +264,20 @@ function dayWindows(shiftDate: string): [string, string][] {
 /** Posição dentro do dia: janela * 1.000.000 + deslocamento na janela. */
 const CURSOR = 1_000_000;
 
-/** Lê um turno aos poucos a partir de `cursor`; devolve o próximo cursor (ou null no fim). */
-async function syncDaySlice(ctx: Ctx, shiftDate: string, cursor: number, deadline: number, out: SyncResult): Promise<number | null> {
+/** Lê um turno aos poucos a partir de `cursor`; devolve o próximo cursor (null no fim) e se a Saipos
+ *  demorou demais (aí para onde estava, sem perder nada, e a próxima chamada tenta de novo). */
+async function syncDaySlice(ctx: Ctx, shiftDate: string, cursor: number, deadline: number, out: SyncResult): Promise<{ next: number | null; slow: boolean }> {
   const wins = dayWindows(shiftDate);
   let w = Math.floor(cursor / CURSOR), off = cursor % CURSOR;
   while (w < wins.length) {
-    const page = await fetchPage(ctx.cfg.token, "created_at", wins[w][0], wins[w][1], off, deadline);
+    let page: Record<string, unknown>[];
+    try { page = await fetchPage(ctx.cfg.token, "created_at", wins[w][0], wins[w][1], off, deadline); }
+    catch (e) { if (e instanceof SaiposSlow) return { next: w * CURSOR + off, slow: true }; throw e; }
     await processSales(ctx, page, shiftDate, out);
     if (page.length < PAGE) { w++; off = 0; } else off += PAGE;
-    if (w < wins.length && Date.now() + 9000 > deadline) return w * CURSOR + off;
+    if (w < wins.length && Date.now() + 9000 > deadline) return { next: w * CURSOR + off, slow: false };
   }
-  return null;
+  return { next: null, slow: false };
 }
 
 /** "Buscar vendas do dia" no painel: processa um pedaço por chamada e devolve onde parou. */
@@ -268,15 +285,16 @@ export async function syncSaiposDay(companyId: string, shiftDate: string, offset
   const ctx = await loadCtx(companyId, false);
   if (!ctx?.cfg.token) throw new Error("Cole o token da Saipos e salve antes de buscar.");
   const out = emptyResult(shiftDate);
-  const next = await syncDaySlice(ctx, shiftDate, offset, Date.now() + BUDGET_MS, out);
+  const { next, slow } = await syncDaySlice(ctx, shiftDate, offset, Date.now() + BUDGET_MS, out);
   await saveSyncStatus(ctx, shiftDate, out);
-  return { result: out, nextOffset: next };
+  return { result: out, nextOffset: next, slow };
 }
 
 interface SyncState {
   inc?: { start: string; end: string | null; offset: number };
   catchup?: { date: string; offset: number; done: boolean };
 }
+const RECENT_H = 3;
 const spLocal = (d: Date) => new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "medium" }).format(d).replace(" ", "T");
 
 /** Tarefa automática: busca só o que mudou desde a última vez (updated_at) e, com o tempo que sobrar,
@@ -301,7 +319,9 @@ export async function syncSaiposCron(companyId: string, deadline: number) {
     const end = inc.end ?? spLocal(now);
     let offset = inc.offset;
     while (true) {
-      const page = await fetchPage(ctx.cfg.token, "updated_at", inc.start, end, offset, deadline);
+      let page: Record<string, unknown>[];
+      try { page = await fetchPage(ctx.cfg.token, "updated_at", inc.start, end, offset, deadline); }
+      catch (e) { if (e instanceof SaiposSlow) { state.inc = { start: inc.start, end, offset }; break; } throw e; }
       await processSales(ctx, page, today, out);
       if (page.length < PAGE) {
         state.inc = { start: spLocal(new Date(new Date(`${end}-03:00`).getTime() - 10 * 60000)), end: null, offset: 0 };
@@ -312,10 +332,23 @@ export async function syncSaiposCron(companyId: string, deadline: number) {
       if (!enough()) break;
     }
 
-    // 2) Repasse completo do turno de ontem (pega o que escapou), aos poucos.
+    // 2) Relê as vendas criadas nas últimas 3 h: a chave da NFC-e pode aparecer depois do fechamento
+    //    sem a Saipos marcar a venda como alterada, e o cupom do cliente ficaria esperando até amanhã.
+    if (enough()) {
+      const from = spLocal(new Date(now.getTime() - RECENT_H * 3600000)), to = spLocal(now);
+      for (let off = 0; enough(); off += PAGE) {
+        let page: Record<string, unknown>[];
+        try { page = await fetchPage(ctx.cfg.token, "created_at", from, to, off, deadline); }
+        catch (e) { if (e instanceof SaiposSlow) break; throw e; }
+        await processSales(ctx, page, today, out);
+        if (page.length < PAGE) break;
+      }
+    }
+
+    // 3) Repasse completo do turno de ontem (pega o que escapou), aos poucos.
     if (enough() && !(state.catchup?.date === yesterday && state.catchup.done)) {
       const c = state.catchup?.date === yesterday ? state.catchup : { date: yesterday, offset: 0, done: false };
-      const next = await syncDaySlice(ctx, yesterday, c.offset, deadline, out);
+      const { next } = await syncDaySlice(ctx, yesterday, c.offset, deadline, out);
       if (next === null) c.done = true; else c.offset = next;
       state.catchup = c;
     }

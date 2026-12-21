@@ -68,8 +68,13 @@ function Saipos() {
       if (test) { const j = JSON.parse(sample); sales = Array.isArray(j) ? j : j.sales; }
       // A rede toda não cabe numa chamada: o servidor devolve onde parou e o painel continua.
       let offset: number | null = 0;
+      let slowRuns = 0;
       while (offset !== null) {
         const r: any = await api<any>("/api/admin/saipos", { date, sales, offset });
+        // Saipos lenta: o servidor parou sem perder nada; tenta de novo algumas vezes antes de desistir.
+        if (r.slow && r.nextOffset === offset) {
+          if (++slowRuns >= 4) throw new Error("A Saipos está demorando demais para responder agora. Tente de novo em alguns minutos.");
+        } else slowRuns = 0;
         for (const [k, val] of Object.entries(r.result ?? {})) if (typeof val === "number") total[k] = (total[k] ?? 0) + val;
         offset = sales ? null : r.nextOffset ?? null;
         if (offset !== null) n.ok(`Lendo vendas… ${fmt(total)}`);
