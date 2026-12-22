@@ -30,6 +30,7 @@ export default function Messages() {
 function NewCampaign({ onSent }: { onSent: () => void }) {
   const { data: tpls } = useData<{ rows: any[] }>("/api/admin/crud/card_templates");
   const { data: stores } = useData<{ rows: any[] }>("/api/admin/crud/stores");
+  const { data: products } = useData<{ rows: any[] }>(`/api/admin/items?from=${new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10)}&limit=500`);
   const [c, setC] = useState({ channel: "push", title: "", body: "", url: "", when: "now", scheduled_at: "" });
   const [seg, setSeg] = useState<any>({});
   const [aud, setAud] = useState<{ audience: number; withConsent: number } | null>(null);
@@ -74,6 +75,12 @@ function NewCampaign({ onSent }: { onSent: () => void }) {
             <Field label="Origem do cadastro"><input className="input" placeholder="ex.: instagram" value={seg.utm ?? ""} onChange={(e) => upSeg({ utm: e.target.value || undefined })} /></Field>
             <Field label="Saldo mínimo (R$ ou pontos)"><input className="input" value={seg.minBalanceText ?? ""} onChange={(e) => upSeg({ minBalanceText: e.target.value, minBalance: e.target.value ? (e.target.value.includes(",") ? toCents(e.target.value) : Number(e.target.value)) : undefined })} /></Field>
           </div>
+          <div className="grid2">
+            <Field label="Comprou o produto" hint="Parte do nome. Ex.: temaki salmão"><input className="input" list="product-names" value={seg.boughtItem ?? ""} onChange={(e) => upSeg({ boughtItem: e.target.value || undefined })} /></Field>
+            <Field label="...nos últimos (dias)" hint="Vazio = em qualquer época"><input className="input" type="number" value={seg.boughtDays ?? ""} onChange={(e) => upSeg({ boughtDays: e.target.value ? Number(e.target.value) : undefined })} /></Field>
+            <Field label="Nunca comprou o produto"><input className="input" list="product-names" value={seg.notBoughtItem ?? ""} onChange={(e) => upSeg({ notBoughtItem: e.target.value || undefined })} /></Field>
+          </div>
+          <datalist id="product-names">{products?.rows.map((p) => <option key={p.item_key} value={p.name} />)}</datalist>
           <label className="check"><input type="checkbox" checked={!!seg.hasReward} onChange={(e) => upSeg({ hasReward: e.target.checked || undefined })} />Só quem tem prêmio para retirar</label>
           <div className="row"><button className="btn" onClick={preview}>Calcular público</button>
             {aud && <span>{aud.audience.toLocaleString("pt-BR")} cartões{c.channel !== "push" && ` · ${aud.withConsent.toLocaleString("pt-BR")} aceitam ofertas`}</span>}</div>
