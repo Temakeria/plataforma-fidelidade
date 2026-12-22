@@ -7,6 +7,7 @@ import { CARD_SELECT, loadCard, runOperation, renderMessage, senderName, type Fu
 import { onCardEvent, runSteps, type Automation } from "./automations";
 import { sendCampaign } from "./campaigns";
 import { syncSaiposCron } from "./saipos";
+import { pruneUnlinkedItems, syncSaiposItems } from "./saipos-items";
 
 const SP_TZ = "America/Sao_Paulo";
 const spDate = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: SP_TZ }).format(d); // YYYY-MM-DD
@@ -73,6 +74,7 @@ export async function runDaily() {
 
   for (const companyId of await activeCompanyIds()) {
     out.companies++;
+    try { await pruneUnlinkedItems(companyId); } catch (e) { console.error("itens", companyId, e); }
 
     // aniversário — bônus no dia e push X dias antes (auto_pushes.days_param)
     const { data: bdayRules } = await db().from("auto_pushes").select("*").eq("company_id", companyId).eq("kind", "birthday").eq("active", true);
@@ -151,6 +153,11 @@ export async function runSaipos() {
     if (Date.now() + 9000 > deadline) { results[companyId] = { deferred: true }; continue; }
     try {
       results[companyId] = await syncSaiposCron(companyId, deadline);
+      // itens consumidos: com o tempo que sobrar (as vendas e o crédito vêm primeiro)
+      if (Date.now() + 10000 < deadline) {
+        try { (results[companyId] as Record<string, unknown>).items = await syncSaiposItems(companyId, deadline); }
+        catch (e) { (results[companyId] as Record<string, unknown>).items = { error: (e as Error).message }; }
+      }
     } catch (e) {
       results[companyId] = { error: (e as Error).message }; // erro de uma empresa não para as outras
     }

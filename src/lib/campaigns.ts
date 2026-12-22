@@ -2,6 +2,7 @@
 import { db } from "./supabase";
 import { deliver, type Channel } from "./notify";
 import { CARD_SELECT, renderMessage, type FullCard } from "./cards";
+import { customersByItem } from "./saipos-items";
 
 export interface Segment {
   templateIds?: string[];
@@ -14,6 +15,9 @@ export interface Segment {
   minBalance?: number;
   hasReward?: boolean;
   onlyWithPush?: boolean;
+  boughtItem?: string;       // comprou este produto (Saipos)
+  boughtDays?: number;       // ...nos últimos X dias
+  notBoughtItem?: string;    // nunca comprou este produto
 }
 
 /** Retorna os cartões do segmento dentro da empresa (até 50 mil). */
@@ -43,6 +47,14 @@ export async function resolveSegment(companyId: string, seg: Segment): Promise<F
       for (const t of tx ?? []) if (!last.has(t.card_id)) last.set(t.card_id, t.store_id);
     }
     cards = cards.filter((c) => last.get(c.id) === seg.storeId);
+  }
+  if (seg.boughtItem?.trim()) {
+    const who = await customersByItem(companyId, seg.boughtItem, seg.boughtDays);
+    cards = cards.filter((c) => who.has(c.customer_id));
+  }
+  if (seg.notBoughtItem?.trim()) {
+    const who = await customersByItem(companyId, seg.notBoughtItem);
+    cards = cards.filter((c) => !who.has(c.customer_id));
   }
   if (seg.onlyWithPush) {
     const ids = new Set<string>();

@@ -21,7 +21,7 @@ export interface SaiposConfig {
 }
 
 /** Datas da Saipos vêm sem fuso: são horário de Brasília. */
-function spTime(v: unknown): string | null {
+export function spTime(v: unknown): string | null {
   if (typeof v !== "string" || !v) return null;
   const iso = v.includes("T") ? v : v.replace(" ", "T");
   return /[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}-03:00`;
@@ -89,7 +89,7 @@ async function callSaipos(path: string, query: Record<string, string | number>, 
 
 const clean = (t: string) => String(t).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
 
-const PAGE = 300;          // padrão da Saipos; páginas maiores da rede toda estouram o tempo deles
+export const PAGE = 300;          // padrão da Saipos; páginas maiores da rede toda estouram o tempo deles
 const BUDGET_MS = 18000;   // cada chamada ao sistema tem tempo limitado (Netlify): trabalha em fatias
 
 /** A Saipos demorou mais do que o tempo que sobra nesta chamada: para aqui e continua na próxima. */
@@ -99,12 +99,12 @@ type Query = Record<string, string | number>;
 const authCache = new Map<string, string>();
 
 /** A Saipos às vezes responde 429/5xx quando está sobrecarregada: tenta de novo, sem passar do prazo. */
-async function callWithRetry(query: Query, auth: string, deadline: number) {
+async function callWithRetry(query: Query, auth: string, deadline: number, path = "search_sales") {
   // Cada chamada só pode usar o tempo que sobra até o prazo (com folga), para nunca estourar o limite do Netlify.
   const once = async () => {
     const left = deadline - Date.now() - 2500;
     if (left < 4000) throw new SaiposSlow("sem tempo nesta chamada");
-    try { return await callSaipos("search_sales", query, auth, Math.min(20000, left)); }
+    try { return await callSaipos(path, query, auth, Math.min(20000, left)); }
     catch (e) {
       const name = (e as Error)?.name;
       if (name === "TimeoutError" || name === "AbortError" || /aborted|timeout/i.test(String((e as Error)?.message))) throw new SaiposSlow("Saipos demorou");
@@ -121,16 +121,16 @@ async function callWithRetry(query: Query, auth: string, deadline: number) {
   return r;
 }
 
-/** Uma página de vendas da Saipos. */
-async function fetchPage(token: string, column: "shift_date" | "updated_at" | "created_at", start: string, end: string, offset: number, deadline: number) {
+/** Uma página de vendas (ou de itens, com path "sales_items") da Saipos. */
+export async function fetchPage(token: string, column: "shift_date" | "updated_at" | "created_at", start: string, end: string, offset: number, deadline: number, path = "search_sales") {
   const t = token.trim();
   // A documentação não diz o formato do cabeçalho: tenta "Bearer <token>" e, se recusar, o token puro.
   const options = /^bearer\s/i.test(t) ? [t] : [`Bearer ${t}`, t];
   const query = { p_date_column_filter: column, p_filter_date_start: start, p_filter_date_end: end, p_limit: PAGE, p_offset: offset };
   let auth = authCache.get(t) ?? options[0];
-  let r = await callWithRetry(query, auth, deadline);
+  let r = await callWithRetry(query, auth, deadline, path);
   if ((r.status === 401 || r.status === 403) && !authCache.has(t) && options.length > 1) {
-    const alt = await callWithRetry(query, options[1], deadline);
+    const alt = await callWithRetry(query, options[1], deadline, path);
     if (alt.status >= 200 && alt.status < 300) { r = alt; auth = options[1]; }
   }
   if (r.status < 200 || r.status >= 300) throw new Error(`Saipos ${r.status}: ${clean(r.text)}`);
@@ -254,7 +254,7 @@ export async function syncSaipos(companyId: string, shiftDate: string, salesOver
 /** Janelas de 3 h por horário de criação cobrindo um turno (das 06:00 do dia às 06:00 do dia seguinte).
  *  Consultas pequenas: a Saipos recusa (sobrecarga) a busca do turno inteiro da rede de uma vez. */
 const WINDOW_H = 3;
-function dayWindows(shiftDate: string): [string, string][] {
+export function dayWindows(shiftDate: string): [string, string][] {
   const out: [string, string][] = [];
   const base = new Date(`${shiftDate}T06:00:00Z`).getTime();
   const fmt = (ms: number) => new Date(ms).toISOString().slice(0, 19);
@@ -262,7 +262,7 @@ function dayWindows(shiftDate: string): [string, string][] {
   return out;
 }
 /** Posição dentro do dia: janela * 1.000.000 + deslocamento na janela. */
-const CURSOR = 1_000_000;
+export const CURSOR = 1_000_000;
 
 /** Lê um turno aos poucos a partir de `cursor`; devolve o próximo cursor (null no fim) e se a Saipos
  *  demorou demais (aí para onde estava, sem perder nada, e a próxima chamada tenta de novo). */
@@ -295,7 +295,7 @@ interface SyncState {
   catchup?: { date: string; offset: number; done: boolean };
 }
 const RECENT_H = 3;
-const spLocal = (d: Date) => new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "medium" }).format(d).replace(" ", "T");
+export const spLocal = (d: Date) => new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "medium" }).format(d).replace(" ", "T");
 
 /** Tarefa automática: busca só o que mudou desde a última vez (updated_at) e, com o tempo que sobrar,
  *  repassa o turno de ontem inteiro. Trabalha em fatias e continua de onde parou na próxima execução. */
