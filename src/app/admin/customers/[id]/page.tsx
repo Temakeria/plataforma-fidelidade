@@ -30,7 +30,7 @@ export default function CustomerPage({ params }: { params: { id: string } }) {
       <Notice msg={n.msg} />
       <div className="builder">
         <div>
-          <Tabs value={tab} onChange={setTab} tabs={[["history", "Histórico"], ["data", "Dados"], ["bonus", "Ajuste de saldo"], ["msgs", "Mensagens e avaliações"]]} />
+          <Tabs value={tab} onChange={setTab} tabs={[["history", "Histórico"], ["items", "O que pede"], ["data", "Dados"], ["bonus", "Ajuste de saldo"], ["msgs", "Mensagens e avaliações"]]} />
           {tab === "history" && (
             <div className="panel table-wrap">
               <table className="table">
@@ -81,6 +81,7 @@ export default function CustomerPage({ params }: { params: { id: string } }) {
               <div><button className="btn primary">Lançar bônus</button></div>
             </form>
           )}
+          {tab === "items" && <Consumption items={data.items} />}
           {tab === "msgs" && (
             <div className="stack">
               <div className="panel"><h3 style={{ marginBottom: 8 }}>Avaliações</h3>
@@ -95,5 +96,45 @@ export default function CustomerPage({ params }: { params: { id: string } }) {
         <aside className="preview"><Pass view={data.card.view} /></aside>
       </div>
     </>
+  );
+}
+
+/** Itens consumidos (Saipos): favoritos e últimos pedidos. */
+function Consumption({ items }: { items?: { top: any[]; recent: any[] } }) {
+  const top = items?.top ?? [], recent = items?.recent ?? [];
+  if (!top.length) return (
+    <div className="panel stack">
+      <p>Ainda não há produtos para este cliente.</p>
+      <p className="mute small">Os itens chegam pela integração com a Saipos quando a venda é ligada ao cliente (CPF na nota ou cupom escaneado). O histórico dos últimos 60 dias é buscado aos poucos depois que a integração é ligada.</p>
+    </div>
+  );
+  const orders: { ref: string; at: string; store?: string; lines: any[] }[] = [];
+  for (const r of recent) {
+    let o = orders.find((x) => x.ref === r.external_ref);
+    if (!o) { o = { ref: r.external_ref, at: r.sold_at, store: r.store?.name, lines: [] }; orders.push(o); }
+    o.lines.push(r);
+  }
+  const qty = (q: number) => Number(q).toLocaleString("pt-BR", { maximumFractionDigits: 2 });
+  return (
+    <div className="stack">
+      <div className="panel table-wrap">
+        <h3 style={{ margin: "4px 4px 10px" }}>Favoritos</h3>
+        <table className="table">
+          <thead><tr><th>Produto</th><th className="num">Quantidade</th><th className="num">Em quantas visitas</th><th>Última vez</th></tr></thead>
+          <tbody>{top.slice(0, 15).map((t) => (
+            <tr key={t.item_key}><td>{t.name}</td><td className="num">{qty(t.quantity)}</td><td className="num">{t.orders}</td><td className="small">{fmtDateTime(t.last_at)}</td></tr>
+          ))}</tbody>
+        </table>
+      </div>
+      <div className="panel">
+        <h3 style={{ marginBottom: 8 }}>Últimos pedidos</h3>
+        <ul className="hist">{orders.slice(0, 10).map((o) => (
+          <li key={o.ref} style={{ display: "block" }}>
+            <div className="small mute">{fmtDateTime(o.at)}{o.store ? ` · ${o.store}` : ""}</div>
+            <div>{o.lines.map((l, i) => <span key={i}>{i ? ", " : ""}{qty(l.quantity)}× {l.name}{l.choices ? <span className="mute"> ({l.choices})</span> : null}</span>)}</div>
+          </li>
+        ))}</ul>
+      </div>
+    </div>
   );
 }
